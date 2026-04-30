@@ -15,6 +15,7 @@ use crate::application::ports::file_ports::OptimizedFileContent;
 use crate::application::ports::file_ports::{
     FileManagementUseCase, FileRetrievalUseCase, FileUploadUseCase,
 };
+use crate::application::ports::inbound::FolderUseCase;
 use crate::application::ports::storage_ports::{FileReadPort, StorageUsagePort};
 use crate::application::ports::thumbnail_ports::ThumbnailPort;
 use crate::common::di::AppState;
@@ -149,6 +150,18 @@ impl FileHandler {
                     }
                 }
 
+                let folder_service = state.applications.folder_service.clone();
+                let resolved_folder_id = Self::resolve_upload_folder_id(
+                    folder_id.clone(),
+                    auth_user.id,
+                    move |user_id| {
+                        let folder_service = folder_service.clone();
+                        async move { folder_service.list_folders_for_owner(None, user_id).await }
+                    },
+                )
+                .await
+                .map_err(Self::domain_error_response)?;
+
                 // ── Spool multipart field to temp file + hash-on-write ──
                 // .dedup_temp is created once by DedupService::initialize() at startup
                 let temp_dir = state.core.path_service.get_root_path().join(".dedup_temp");
@@ -216,7 +229,7 @@ impl FileHandler {
                     let dto = upload_service
                         .upload_file_streaming(
                             filename,
-                            folder_id,
+                            Some(resolved_folder_id.clone()),
                             content_type,
                             &temp_path,
                             0,
@@ -258,7 +271,7 @@ impl FileHandler {
                 match upload_service
                     .upload_file_streaming(
                         filename.clone(),
-                        folder_id,
+                        Some(resolved_folder_id),
                         content_type,
                         &temp_path,
                         total_size,
@@ -291,6 +304,37 @@ impl FileHandler {
             })),
         )
             .into_response())
+    }
+
+    async fn resolve_upload_folder_id<F, Fut>(
+        folder_id: Option<String>,
+        user_id: uuid::Uuid,
+        list_root_folders: F,
+    ) -> Result<String, crate::common::errors::DomainError>
+    where
+        F: FnOnce(uuid::Uuid) -> Fut,
+        Fut: std::future::Future<
+                Output = Result<
+                    Vec<crate::application::dtos::folder_dto::FolderDto>,
+                    crate::common::errors::DomainError,
+                >,
+            >,
+    {
+        if let Some(folder_id) = folder_id {
+            return Ok(folder_id);
+        }
+
+        let folders = list_root_folders(user_id).await?;
+        folders
+            .into_iter()
+            .next()
+            .map(|folder| folder.id)
+            .ok_or_else(|| {
+                crate::common::errors::DomainError::internal_error(
+                    "FileUpload",
+                    "Unable to resolve user home folder",
+                )
+            })
     }
 
     // ═══════════════════════════════════════════════════════════════════════
@@ -1065,4 +1109,38 @@ impl FileHandler {
 pub struct MoveFilePayload {
     /// Target folder ID (None means root)
     pub folder_id: Option<String>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::FileHandler;
+    use crate::application::dtos::folder_dto::FolderDto;
+    use uuid::Uuid;
+
+    #[tokio::test]
+    async fn resolves_missing_upload_folder_id_to_first_root_folder() {
+        let user_id = Uuid::parse_str("550e8400-e29b-41d4-a716-446655440000").unwrap();
+        let root_folder = FolderDto {
+            id: "home-folder-123".to_string(),
+            name: "My Folder - testuser".to_string(),
+            path: "/My Folder - testuser".to_string(),
+            parent_id: None,
+            owner_id: Some(user_id.to_string()),
+            created_at: 0,
+            modified_at: 0,
+            is_root: true,
+            icon_class: std::sync::Arc::from("fas fa-folder"),
+            icon_special_class: std::sync::Arc::from("folder-icon"),
+            category: std::sync::Arc::from("Folder"),
+        };
+
+        let resolved = FileHandler::resolve_upload_folder_id(None, user_id, move |_| {
+            let root_folder = root_folder.clone();
+            async move { Ok(vec![root_folder]) }
+        })
+        .await
+        .expect("expected home folder fallback to resolve");
+
+        assert_eq!(resolved, "home-folder-123");
+    }
 }
